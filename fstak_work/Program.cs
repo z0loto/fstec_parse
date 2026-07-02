@@ -1,11 +1,15 @@
 ﻿using ClosedXML.Excel;
 using HtmlAgilityPack;
+using Microsoft.Graph.Models.CallRecords;
 using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
+using System.Net.Security;
+using System.Security.Cryptography.X509Certificates;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Xml;
@@ -16,8 +20,8 @@ namespace FSTECParser
     {
         static async Task Main(string[] args)
         {
-            string inputFilePath = "input.xlsx"; // Путь к входному файлу
-            string outputFilePath = "output.xlsx"; // Путь к выходному файлу
+            string inputFilePath = @"E:\fstak\input.xlsx"; // Путь к входному файлу
+            string outputFilePath = @"E:\fstak\output.xlsx"; // Путь к выходному файлу
 
             var parser = new FSTECParser();
             await parser.ProcessAsync(inputFilePath, outputFilePath);
@@ -46,11 +50,32 @@ namespace FSTECParser
 
         public FSTECParser()
         {
-            _httpClient = new HttpClient();
-            _httpClient.DefaultRequestHeaders.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
-            _httpClient.DefaultRequestHeaders.Add("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+            // Настраиваем обработчик для обхода проблем с SSL-сертификатом
+            var handler = new HttpClientHandler
+            {
+                // Принимать все сертификаты (в том числе самоподписанные 
+                // и от недоверенных ЦС)
+                ServerCertificateCustomValidationCallback =
+                    (HttpRequestMessage request, X509Certificate2 certificate,
+                     X509Chain chain, SslPolicyErrors sslErrors) =>
+                    {
+                        // Возвращаем true — принимаем любой сертификат
+                        return true;
+                    }
+            };
+
+            _httpClient = new HttpClient(handler);
+
+            // Принудительно включаем TLS 1.2 и TLS 1.3
+            ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | SecurityProtocolType.Tls13;
+
+            _httpClient.DefaultRequestHeaders.Add("User-Agent",
+     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36 Edg/149.0.0.0");
+            _httpClient.DefaultRequestHeaders.Add("Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
             _httpClient.Timeout = TimeSpan.FromSeconds(30);
         }
+
 
         public async Task ProcessAsync(string inputFilePath, string outputFilePath)
         {
@@ -145,8 +170,26 @@ namespace FSTECParser
             var request = new HttpRequestMessage(HttpMethod.Get, searchUrl);
             request.Headers.Add("X-Requested-With", "XMLHttpRequest"); // AJAX-запрос
 
+            //слишком быстро чиатет ответ
             var response = await _httpClient.SendAsync(request);
             var html = await response.Content.ReadAsStringAsync();
+
+            // === КЛЮЧЕВАЯ ПРОВЕРКА: есть ли "Нет результатов" ===
+            if (html.Contains("Нет результатов", StringComparison.OrdinalIgnoreCase))
+            {
+                Console.WriteLine($"  [!] По запросу '{component.Name}' ничего не найдено — пропускаем");
+                return vulnerabilities; // Пустой список
+            }
+
+            // Логируем ответ для отладки
+            Console.WriteLine($"  [DEBUG] Длина ответа: {html.Length} символов");
+            Console.WriteLine($"  [DEBUG] Первые 500 символов ответа:\n{html.Substring(0, Math.Min(500, html.Length))}");
+            Console.WriteLine($"  [DEBUG] Содержит 'nginx': {html.Contains("nginx", StringComparison.OrdinalIgnoreCase)}");
+            Console.WriteLine($"  [DEBUG] Содержит 'ajax': {html.Contains("ajax")}");
+
+            // Сохраняем ответ в файл для анализа
+            File.WriteAllText($"debug_response_{component.Name.Replace(" ", "_")}.html", html);
+
 
             var doc = new HtmlDocument();
             doc.LoadHtml(html);
@@ -439,7 +482,7 @@ namespace FSTECParser
                 worksheet.Cell(1, 4).Value = "Версия ПО (ФСТЭК)";
                 worksheet.Cell(1, 5).Value = "BDU ID";
                 worksheet.Cell(1, 6).Value = "Ссылка";
-                worksheet.Cell(1, 7).Value = "Совпадение версии";
+                worksheet.Cell(1, 7).Value = "Статус";
 
                 // Форматируем заголовки
                 var headerRange = worksheet.Range(1, 1, 1, 7);
@@ -456,18 +499,26 @@ namespace FSTECParser
                     worksheet.Cell(row, 4).Value = result.FstecVersion;
                     worksheet.Cell(row, 5).Value = result.BduId;
                     worksheet.Cell(row, 6).Value = result.Url;
-                    worksheet.Cell(row, 7).Value = result.IsMatch ? "Да" : "Нет";
+                    worksheet.Cell(row, 7).Value = result.Status;
 
-                    // Если нет совпадения - выделяем красным
-                    if (!result.IsMatch)
+                    var rowRange = worksheet.Range(row, 1, row, 7);
+
+                    // Цветовая маркировка по статусу
+                    if (result.Status == "Не найдено на сайте")
                     {
-                        var rowRange = worksheet.Range(row, 1, row, 7);
-                        rowRange.Style.Fill.BackgroundColor = XLColor.LightCoral;
+                        rowRange.Style.Fill.BackgroundColor = XLColor.LightGray; // Серый — не найдено
+                    }
+                    else if (result.IsMatch)
+                    {
+                        rowRange.Style.Fill.BackgroundColor = XLColor.LightGreen; // Зелёный — совпадение
+                    }
+                    else if (result.Status.StartsWith("Ошибка"))
+                    {
+                        rowRange.Style.Fill.BackgroundColor = XLColor.Orange; // Оранжевый — ошибка
                     }
                     else
                     {
-                        var rowRange = worksheet.Range(row, 1, row, 7);
-                        rowRange.Style.Fill.BackgroundColor = XLColor.LightGreen;
+                        rowRange.Style.Fill.BackgroundColor = XLColor.LightCoral; // Красный — версия не совпадает
                     }
 
                     row++;
@@ -490,5 +541,6 @@ namespace FSTECParser
         public string BduId { get; set; }
         public string Url { get; set; }
         public bool IsMatch { get; set; }
+        public string Status { get; set; }  // Новое поле
     }
 }
