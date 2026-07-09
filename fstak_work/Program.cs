@@ -35,6 +35,12 @@ namespace FSTECParser
         }
     }
 
+    public class RawVulnerabilityLink
+    {
+        public string BduId { get; set; } = string.Empty;
+        public string Url { get; set; } = string.Empty;
+    }
+
     public class ComponentInfo
     {
         public string Name { get; set; } = string.Empty;
@@ -120,6 +126,14 @@ namespace FSTECParser
             Console.WriteLine($"Загружено {components.Count} компонентов из файла");
 
             var results = new List<ResultRow>();
+            int saveCounter = 0;  // Счетчик для пакетного сохранения
+
+            // Создаем файл с заголовками, если его еще нет
+            if (!File.Exists(outputFilePath))
+            {
+                CreateExcelWithHeaders(outputFilePath);
+                Console.WriteLine($"[OK] Создан файл результатов: {outputFilePath}");
+            }
 
             // 2. Для каждого компонента ищем на сайте ФСТЭК
             for (int i = 0; i < components.Count; i++)
@@ -168,12 +182,28 @@ namespace FSTECParser
                             }
                             else
                             {
+                                if(result.FstecVersion == "")
+                                {
+                                    result.IsMatch = false;
+                                    result.Status = "ПО не обнаружено в таблице";
+                                }
                                 result.IsMatch = false;
                                 result.Status = "Версия не совпадает";
                             }
 
                             results.Add(result);
                         }
+                    }
+
+                    saveCounter++;
+
+                    // === СОХРАНЕНИЕ КАЖДЫЕ 20 ЗАПИСЕЙ ===
+                    if (results.Count >= 20)
+                    {
+                        Console.WriteLine($"  [SAVE] Сохраняю пакет из {results.Count} записей...");
+                        AppendResultsToExcel(results, outputFilePath);
+                        results.Clear();  // Очищаем список после сохранения
+                        Console.WriteLine($"  [OK] Сохранено. Обработано компонентов: {saveCounter}");
                     }
 
                     // Задержка чтобы не перегружать сервер
@@ -193,12 +223,111 @@ namespace FSTECParser
                         IsMatch = false,
                         Status = $"Ошибка: {ex.Message}"
                     });
+                    saveCounter++;
                 }
             }
 
-            // 3. Записываем результаты в Excel
-            WriteResultsToExcel(results, outputFilePath);
+            // === СОХРАНЕНИЕ ОСТАВШИХСЯ ЗАПИСЕЙ (если их меньше 20) ===
+            if (results.Count > 0)
+            {
+                Console.WriteLine($"[SAVE] Сохраняю оставшиеся {results.Count} записей...");
+                AppendResultsToExcel(results, outputFilePath);
+                Console.WriteLine($"[OK] Все результаты сохранены");
+            }
+            else
+            {
+                Console.WriteLine($"[OK] Все результаты уже сохранены");
+            }
         }
+
+        private void CreateExcelWithHeaders(string filePath)
+        {
+            using (var workbook = new XLWorkbook())
+            {
+                var worksheet = workbook.Worksheets.Add("Результаты");
+
+                // Заголовки
+                worksheet.Cell(1, 1).Value = "Наименование компонента";
+                worksheet.Cell(1, 2).Value = "Версия компонента";
+                worksheet.Cell(1, 3).Value = "Наименование ПО (ФСТЭК)";
+                worksheet.Cell(1, 4).Value = "Версия ПО (ФСТЭК)";
+                worksheet.Cell(1, 5).Value = "BDU ID";
+                worksheet.Cell(1, 6).Value = "Ссылка";
+                worksheet.Cell(1, 7).Value = "Статус";
+
+                // Форматируем заголовки
+                var headerRange = worksheet.Range(1, 1, 1, 7);
+                headerRange.Style.Font.Bold = true;
+                headerRange.Style.Fill.BackgroundColor = XLColor.LightGray;
+
+                // Автоподбор ширины колонок
+                worksheet.Columns().AdjustToContents();
+
+                workbook.SaveAs(filePath);
+            }
+        }
+
+        private void AppendResultsToExcel(List<ResultRow> results, string filePath)
+        {
+            if (results.Count == 0) return;
+
+            try
+            {
+                using (var workbook = new XLWorkbook(filePath))
+                {
+                    var worksheet = workbook.Worksheet("Результаты");
+
+                    // Находим первую пустую строку
+                    int startRow = worksheet.LastRowUsed()?.RowNumber() + 1 ?? 2;
+
+                    // Записываем данные
+                    int row = startRow;
+                    foreach (var result in results)
+                    {
+                        worksheet.Cell(row, 1).Value = result.ComponentName;
+                        worksheet.Cell(row, 2).Value = result.ComponentVersion;
+                        worksheet.Cell(row, 3).Value = result.FstecSoftwareName;
+                        worksheet.Cell(row, 4).Value = result.FstecVersion;
+                        worksheet.Cell(row, 5).Value = result.BduId;
+                        worksheet.Cell(row, 6).Value = result.Url;
+                        worksheet.Cell(row, 7).Value = result.Status;
+
+                        var rowRange = worksheet.Range(row, 1, row, 7);
+
+                        // Цветовая маркировка по статусу
+                        if (result.Status == "Не найдено на сайте")
+                        {
+                            rowRange.Style.Fill.BackgroundColor = XLColor.LightGray;
+                        }
+                        else if (result.IsMatch)
+                        {
+                            rowRange.Style.Fill.BackgroundColor = XLColor.LightGreen;
+                        }
+                        else if (result.Status.StartsWith("Ошибка"))
+                        {
+                            rowRange.Style.Fill.BackgroundColor = XLColor.Orange;
+                        }
+                        else
+                        {
+                            rowRange.Style.Fill.BackgroundColor = XLColor.LightCoral;
+                        }
+
+                        row++;
+                    }
+
+                    // Автоподбор ширины колонок
+                    worksheet.Columns().AdjustToContents();
+
+                    workbook.Save();
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[ERROR] Ошибка при сохранении в Excel: {ex.Message}");
+                Console.WriteLine($"[ERROR] Возможно, файл открыт в Excel. Закройте его и повторите.");
+            }
+        }
+
 
         private List<ComponentInfo> ReadComponentsFromExcel(string filePath)
         {
@@ -313,7 +442,7 @@ namespace FSTECParser
             driver.Navigate().GoToUrl(url);
 
             // Ждём, пока Vue.js отрендерит данные (исчезнут шаблоны {{...}})
-            var wait = new WebDriverWait(driver, TimeSpan.FromSeconds(15));
+            var wait = new WebDriverWait(driver, TimeSpan.FromSeconds(175));
             try
             {
                 wait.Until(d =>
@@ -375,7 +504,7 @@ namespace FSTECParser
                 return results;
             }
 
-            Console.WriteLine($"  [OK] Найдено {innerRows.Count} строк с ПО");
+            Console.WriteLine($"  [OK] Найдено {innerRows.Count - 1} строк с ПО");
 
             // === ШАГ 5: Обрабатываем каждую строку ===
             foreach (var row in innerRows)
@@ -411,11 +540,19 @@ namespace FSTECParser
             if (results.Count == 0)
             {
                 Console.WriteLine($"  [!] В таблице не найдено ПО с именем '{searchName}'");
+                results.Add(new VulnerabilityInfo
+                {
+                    BduId = bduId,
+                    Url = url,
+                    SoftwareName = "",
+                    SoftwareVersion = ""
+                });
             }
 
             return results;
         }
 
+        private void IsCountEmphty() { }
         private bool IsVersionInRange(string componentVersion, string fstecVersion)
         {
             if (string.IsNullOrEmpty(componentVersion) || string.IsNullOrEmpty(fstecVersion))
@@ -543,66 +680,66 @@ namespace FSTECParser
             return 0;
         }
 
-        private void WriteResultsToExcel(List<ResultRow> results, string filePath)
-        {
-            using (var workbook = new XLWorkbook())
-            {
-                var worksheet = workbook.Worksheets.Add("Результаты");
+        //private void WriteResultsToExcel(List<ResultRow> results, string filePath)
+        //{
+        //    using (var workbook = new XLWorkbook())
+        //    {
+        //        var worksheet = workbook.Worksheets.Add("Результаты");
 
-                // Заголовки
-                worksheet.Cell(1, 1).Value = "Наименование компонента";
-                worksheet.Cell(1, 2).Value = "Версия компонента";
-                worksheet.Cell(1, 3).Value = "Наименование ПО (ФСТЭК)";
-                worksheet.Cell(1, 4).Value = "Версия ПО (ФСТЭК)";
-                worksheet.Cell(1, 5).Value = "BDU ID";
-                worksheet.Cell(1, 6).Value = "Ссылка";
-                worksheet.Cell(1, 7).Value = "Статус";
+        //        // Заголовки
+        //        worksheet.Cell(1, 1).Value = "Наименование компонента";
+        //        worksheet.Cell(1, 2).Value = "Версия компонента";
+        //        worksheet.Cell(1, 3).Value = "Наименование ПО (ФСТЭК)";
+        //        worksheet.Cell(1, 4).Value = "Версия ПО (ФСТЭК)";
+        //        worksheet.Cell(1, 5).Value = "BDU ID";
+        //        worksheet.Cell(1, 6).Value = "Ссылка";
+        //        worksheet.Cell(1, 7).Value = "Статус";
 
-                // Форматируем заголовки
-                var headerRange = worksheet.Range(1, 1, 1, 7);
-                headerRange.Style.Font.Bold = true;
-                headerRange.Style.Fill.BackgroundColor = XLColor.LightGray;
+        //        // Форматируем заголовки
+        //        var headerRange = worksheet.Range(1, 1, 1, 7);
+        //        headerRange.Style.Font.Bold = true;
+        //        headerRange.Style.Fill.BackgroundColor = XLColor.LightGray;
 
-                // Записываем данные
-                int row = 2;
-                foreach (var result in results)
-                {
-                    worksheet.Cell(row, 1).Value = result.ComponentName;
-                    worksheet.Cell(row, 2).Value = result.ComponentVersion;
-                    worksheet.Cell(row, 3).Value = result.FstecSoftwareName;
-                    worksheet.Cell(row, 4).Value = result.FstecVersion;
-                    worksheet.Cell(row, 5).Value = result.BduId;
-                    worksheet.Cell(row, 6).Value = result.Url;
-                    worksheet.Cell(row, 7).Value = result.Status;
+        //        // Записываем данные
+        //        int row = 2;
+        //        foreach (var result in results)
+        //        {
+        //            worksheet.Cell(row, 1).Value = result.ComponentName;
+        //            worksheet.Cell(row, 2).Value = result.ComponentVersion;
+        //            worksheet.Cell(row, 3).Value = result.FstecSoftwareName;
+        //            worksheet.Cell(row, 4).Value = result.FstecVersion;
+        //            worksheet.Cell(row, 5).Value = result.BduId;
+        //            worksheet.Cell(row, 6).Value = result.Url;
+        //            worksheet.Cell(row, 7).Value = result.Status;
 
-                    var rowRange = worksheet.Range(row, 1, row, 7);
+        //            var rowRange = worksheet.Range(row, 1, row, 7);
 
-                    // Цветовая маркировка по статусу
-                    if (result.Status == "Не найдено на сайте")
-                    {
-                        rowRange.Style.Fill.BackgroundColor = XLColor.LightGray;
-                    }
-                    else if (result.IsMatch)
-                    {
-                        rowRange.Style.Fill.BackgroundColor = XLColor.LightGreen;
-                    }
-                    else if (result.Status.StartsWith("Ошибка"))
-                    {
-                        rowRange.Style.Fill.BackgroundColor = XLColor.Orange;
-                    }
-                    else
-                    {
-                        rowRange.Style.Fill.BackgroundColor = XLColor.LightCoral;
-                    }
+        //            // Цветовая маркировка по статусу
+        //            if (result.Status == "Не найдено на сайте")
+        //            {
+        //                rowRange.Style.Fill.BackgroundColor = XLColor.LightGray;
+        //            }
+        //            else if (result.IsMatch)
+        //            {
+        //                rowRange.Style.Fill.BackgroundColor = XLColor.LightGreen;
+        //            }
+        //            else if (result.Status.StartsWith("Ошибка"))
+        //            {
+        //                rowRange.Style.Fill.BackgroundColor = XLColor.Orange;
+        //            }
+        //            else
+        //            {
+        //                rowRange.Style.Fill.BackgroundColor = XLColor.LightCoral;
+        //            }
 
-                    row++;
-                }
+        //            row++;
+        //        }
 
-                // Автоподбор ширины колонок
-                worksheet.Columns().AdjustToContents();
+        //        // Автоподбор ширины колонок
+        //        worksheet.Columns().AdjustToContents();
 
-                workbook.SaveAs(filePath);
-            }
-        }
+        //        workbook.SaveAs(filePath);
+        //    }
+        //}
     }
 }
