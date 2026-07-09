@@ -1,18 +1,19 @@
-﻿using ClosedXML.Excel;
-using HtmlAgilityPack;
-using Microsoft.Graph.Models.CallRecords;
-using System;
+﻿using System;
 using System.Collections.Generic;
-using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Security;
 using System.Security.Cryptography.X509Certificates;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
-using System.Xml;
+using ClosedXML.Excel;
+using HtmlAgilityPack;
+using OpenQA.Selenium;
+using OpenQA.Selenium.Chrome;
+using OpenQA.Selenium.Support.UI;
 
 namespace FSTECParser
 {
@@ -20,11 +21,15 @@ namespace FSTECParser
     {
         static async Task Main(string[] args)
         {
-            string inputFilePath = @"E:\fstak\input.xlsx"; // Путь к входному файлу
-            string outputFilePath = @"E:\fstak\output.xlsx"; // Путь к выходному файлу
+            Console.OutputEncoding = Encoding.UTF8;
 
-            var parser = new FSTECParser();
-            await parser.ProcessAsync(inputFilePath, outputFilePath);
+            string inputFilePath = @"E:\fstak\input.xlsx";
+            string outputFilePath = @"E:\fstak\output.xlsx";
+
+            using (var parser = new FSTECParser())
+            {
+                await parser.ProcessAsync(inputFilePath, outputFilePath);
+            }
 
             Console.WriteLine("Парсинг завершен. Результаты сохранены в " + outputFilePath);
         }
@@ -32,50 +37,81 @@ namespace FSTECParser
 
     public class ComponentInfo
     {
-        public string Name { get; set; }
-        public string Version { get; set; }
+        public string Name { get; set; } = string.Empty;
+        public string Version { get; set; } = string.Empty;
     }
 
     public class VulnerabilityInfo
     {
-        public string BduId { get; set; }
-        public string Url { get; set; }
-        public string SoftwareName { get; set; }
-        public string SoftwareVersion { get; set; }
+        public string BduId { get; set; } = string.Empty;
+        public string Url { get; set; } = string.Empty;
+        public string SoftwareName { get; set; } = string.Empty;
+        public string SoftwareVersion { get; set; } = string.Empty;
     }
 
-    public class FSTECParser
+    public class ResultRow
     {
+        public string ComponentName { get; set; } = string.Empty;
+        public string ComponentVersion { get; set; } = string.Empty;
+        public string FstecSoftwareName { get; set; } = string.Empty;
+        public string FstecVersion { get; set; } = string.Empty;
+        public string BduId { get; set; } = string.Empty;
+        public string Url { get; set; } = string.Empty;
+        public bool IsMatch { get; set; }
+        public string Status { get; set; } = string.Empty;
+    }
+
+    public class FSTECParser : IDisposable
+    {
+        private readonly IWebDriver _driver;
         private readonly HttpClient _httpClient;
+        private const string UserAgent =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36 Edg/150.0.0.0";
 
         public FSTECParser()
         {
-            // Настраиваем обработчик для обхода проблем с SSL-сертификатом
+            // Selenium WebDriver для страниц, требующих JavaScript
+            var options = new ChromeOptions();
+
+            // === ОБЯЗАТЕЛЬНЫЕ настройки для обхода SSL ===
+            options.AddArgument("--ignore-certificate-errors");  // Игнорировать ошибки сертификатов
+            options.AddArgument("--allow-running-insecure-content");  // Разрешить небезопасный контент
+            options.AddArgument("--disable-web-security");  // Отключить проверку безопасности
+            options.AddArgument("--ignore-urlfetcher-cert-requests");  // Игнорировать сертификаты URL
+            options.AddArgument("--reduce-security-for-testing");      // Снизить безопасность для тестов
+
+            options.AddArgument("--headless");
+            options.AddArgument("--disable-gpu");
+            options.AddArgument("--no-sandbox");
+            options.AddArgument("--window-size=1920,1080");
+            options.AddArgument($"user-agent={UserAgent}");
+
+            // Флаг, чтобы сайт не определял автоматизацию
+            options.AddExcludedArgument("enable-automation");
+            options.AddAdditionalOption("useAutomationExtension", false);
+
+            _driver = new ChromeDriver(options);
+            _driver.Manage().Timeouts().ImplicitWait = TimeSpan.FromSeconds(5);
+
+            // HttpClient для страницы результатов поиска (не требует JS)
             var handler = new HttpClientHandler
             {
-                // Принимать все сертификаты (в том числе самоподписанные 
-                // и от недоверенных ЦС)
                 ServerCertificateCustomValidationCallback =
-                    (HttpRequestMessage request, X509Certificate2 certificate,
-                     X509Chain chain, SslPolicyErrors sslErrors) =>
-                    {
-                        // Возвращаем true — принимаем любой сертификат
-                        return true;
-                    }
+                    (HttpRequestMessage request, X509Certificate2? certificate,
+                        X509Chain? chain, SslPolicyErrors sslErrors) => true
             };
-
             _httpClient = new HttpClient(handler);
-
-            // Принудительно включаем TLS 1.2 и TLS 1.3
-            ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | SecurityProtocolType.Tls13;
-
-            _httpClient.DefaultRequestHeaders.Add("User-Agent",
-     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36 Edg/149.0.0.0");
+            _httpClient.DefaultRequestHeaders.Add("User-Agent", UserAgent);
             _httpClient.DefaultRequestHeaders.Add("Accept",
                 "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
-            _httpClient.Timeout = TimeSpan.FromSeconds(30);
+            _httpClient.Timeout = TimeSpan.FromSeconds(180);
         }
 
+        public void Dispose()
+        {
+            _driver?.Quit();
+            _httpClient?.Dispose();
+        }
 
         public async Task ProcessAsync(string inputFilePath, string outputFilePath)
         {
@@ -95,25 +131,49 @@ namespace FSTECParser
                 {
                     var vulnerabilities = await SearchVulnerabilitiesAsync(component);
 
-                    foreach (var vuln in vulnerabilities)
+                    if (vulnerabilities.Count == 0)
                     {
-                        var result = new ResultRow
+                        // Ничего не найдено — добавляем пустую запись
+                        Console.WriteLine($"  [!] По запросу ничего не найдено — добавляем пустую запись");
+                        results.Add(new ResultRow
                         {
                             ComponentName = component.Name,
                             ComponentVersion = component.Version,
-                            BduId = vuln.BduId,
-                            Url = vuln.Url,
-                            FstecSoftwareName = vuln.SoftwareName,
-                            FstecVersion = vuln.SoftwareVersion
-                        };
-
-                        // Проверяем, попадает ли версия в диапазон
-                        if (IsVersionInRange(component.Version, vuln.SoftwareVersion))
+                            FstecSoftwareName = "",
+                            FstecVersion = "",
+                            BduId = "",
+                            Url = "",
+                            IsMatch = false,
+                            Status = "Не найдено на сайте"
+                        });
+                    }
+                    else
+                    {
+                        foreach (var vuln in vulnerabilities)
                         {
-                            result.IsMatch = true;
-                        }
+                            var result = new ResultRow
+                            {
+                                ComponentName = component.Name,
+                                ComponentVersion = component.Version,
+                                BduId = vuln.BduId,
+                                Url = vuln.Url,
+                                FstecSoftwareName = vuln.SoftwareName,
+                                FstecVersion = vuln.SoftwareVersion
+                            };
 
-                        results.Add(result);
+                            if (IsVersionInRange(component.Version, vuln.SoftwareVersion))
+                            {
+                                result.IsMatch = true;
+                                result.Status = "Совпадение версии";
+                            }
+                            else
+                            {
+                                result.IsMatch = false;
+                                result.Status = "Версия не совпадает";
+                            }
+
+                            results.Add(result);
+                        }
                     }
 
                     // Задержка чтобы не перегружать сервер
@@ -122,6 +182,17 @@ namespace FSTECParser
                 catch (Exception ex)
                 {
                     Console.WriteLine($"Ошибка при обработке {component.Name}: {ex.Message}");
+                    results.Add(new ResultRow
+                    {
+                        ComponentName = component.Name,
+                        ComponentVersion = component.Version,
+                        FstecSoftwareName = "",
+                        FstecVersion = "",
+                        BduId = "",
+                        Url = "",
+                        IsMatch = false,
+                        Status = $"Ошибка: {ex.Message}"
+                    });
                 }
             }
 
@@ -136,7 +207,7 @@ namespace FSTECParser
             using (var workbook = new XLWorkbook(filePath))
             {
                 var worksheet = workbook.Worksheet(1);
-                var rows = worksheet.RowsUsed().Skip(1); // Пропускаем заголовок
+                var rows = worksheet.RowsUsed();
 
                 foreach (var row in rows)
                 {
@@ -147,11 +218,12 @@ namespace FSTECParser
                     {
                         // Заменяем "-" на " " в наименовании
                         name = name.Replace("-", " ").Trim();
+                        version = version?.Replace(",", ".").Trim() ?? "";
 
                         components.Add(new ComponentInfo
                         {
                             Name = name,
-                            Version = version?.Trim() ?? ""
+                            Version = version
                         });
                     }
                 }
@@ -160,49 +232,41 @@ namespace FSTECParser
             return components;
         }
 
+        // Поиск уязвимостей для одного компонента на сайте ФСТЭК
         private async Task<List<VulnerabilityInfo>> SearchVulnerabilitiesAsync(ComponentInfo component)
         {
             var vulnerabilities = new List<VulnerabilityInfo>();
 
-            // Поиск на сайте ФСТЭК через AJAX
             string searchUrl = $"https://bdu.fstec.ru/vul?ajax=vuls&search={Uri.EscapeDataString(component.Name)}";
 
             var request = new HttpRequestMessage(HttpMethod.Get, searchUrl);
-            request.Headers.Add("X-Requested-With", "XMLHttpRequest"); // AJAX-запрос
+            request.Headers.Add("X-Requested-With", "XMLHttpRequest");
 
-            //слишком быстро чиатет ответ
             var response = await _httpClient.SendAsync(request);
             var html = await response.Content.ReadAsStringAsync();
 
-            // === КЛЮЧЕВАЯ ПРОВЕРКА: есть ли "Нет результатов" ===
+            // Проверка: поиск ничего не нашёл
             if (html.Contains("Нет результатов", StringComparison.OrdinalIgnoreCase))
             {
                 Console.WriteLine($"  [!] По запросу '{component.Name}' ничего не найдено — пропускаем");
-                return vulnerabilities; // Пустой список
+                return vulnerabilities;
             }
-
-            // Логируем ответ для отладки
-            Console.WriteLine($"  [DEBUG] Длина ответа: {html.Length} символов");
-            Console.WriteLine($"  [DEBUG] Первые 500 символов ответа:\n{html.Substring(0, Math.Min(500, html.Length))}");
-            Console.WriteLine($"  [DEBUG] Содержит 'nginx': {html.Contains("nginx", StringComparison.OrdinalIgnoreCase)}");
-            Console.WriteLine($"  [DEBUG] Содержит 'ajax': {html.Contains("ajax")}");
-
-            // Сохраняем ответ в файл для анализа
-            File.WriteAllText($"debug_response_{component.Name.Replace(" ", "_")}.html", html);
-
 
             var doc = new HtmlDocument();
             doc.LoadHtml(html);
 
-            // Ищем ссылки на уязвимости — они могут быть в формате /vul/2024-02851
-            var links = doc.DocumentNode.SelectNodes("//a[contains(@href, '/vul/')]");
+            // Ищем ссылки на уязвимости
+            var links = doc.DocumentNode.SelectNodes(
+                "//a[contains(@href, '/vul/') " +
+                "and not(contains(@href, '?')) " +
+                "and not(ancestor::nav) " +
+                "and not(ancestor::header) " +
+                "and not(ancestor::footer)]"
+            );
 
-            if (links == null)
-            {
-                Console.WriteLine($"  [!] Не найдено результатов поиска для '{component.Name}'");
-                return vulnerabilities;
-            }
+            if (links == null) return vulnerabilities;
 
+            var bduIdPattern = new Regex(@"/vul/(\d{4}-\d+)\s*$");
             var processedUrls = new HashSet<string>();
 
             foreach (var link in links)
@@ -210,132 +274,143 @@ namespace FSTECParser
                 var href = link.GetAttributeValue("href", "");
                 if (string.IsNullOrEmpty(href)) continue;
 
-                // Нормализуем ссылку
-                if (!href.StartsWith("http"))
-                {
-                    href = "https://bdu.fstec.ru" + href;
-                }
+                var match = bduIdPattern.Match(href);
+                if (!match.Success) continue;
 
-                // Извлекаем ID уязвимости (формат: BDU:2024-02851)
-                var bduIdMatch = Regex.Match(href, @"/vul/(\d{4}-\d+)");
-                if (!bduIdMatch.Success) continue;
+                var bduId = "BDU:" + match.Groups[1].Value;
+                var fullUrl = href.StartsWith("http") ? href : "https://bdu.fstec.ru" + href;
 
-                var bduId = "BDU:" + bduIdMatch.Groups[1].Value;
-
-                if (processedUrls.Contains(href)) continue;
-                processedUrls.Add(href);
+                if (processedUrls.Contains(fullUrl)) continue;
+                processedUrls.Add(fullUrl);
 
                 Console.WriteLine($"  Найдена уязвимость: {bduId}");
 
-                // Загружаем страницу уязвимости
                 try
                 {
-                    var vulnHtml = await _httpClient.GetStringAsync(href);
-                    var vulnDoc = new HtmlDocument();
-                    vulnDoc.LoadHtml(vulnHtml);
-
-                    // Парсим таблицу "Уязвимое ПО" по уточненной структуре
-                    var vulnInfos = ParseVulnerableSoftware(vulnDoc, component.Name, bduId, href);
+                    // Передаём _driver, т.к. страница уязвимости требует JavaScript
+                    var vulnInfos = ParseVulnerableSoftware(_driver, component.Name, bduId, fullUrl);
                     vulnerabilities.AddRange(vulnInfos);
 
-                    await Task.Delay(500); // Задержка между запросами
+                    await Task.Delay(500);
                 }
                 catch (Exception ex)
                 {
-                    Console.WriteLine($"  Ошибка загрузки {href}: {ex.Message}");
+                    Console.WriteLine($"  Ошибка загрузки {fullUrl}: {ex.Message}");
                 }
             }
 
             return vulnerabilities;
         }
 
-        private List<VulnerabilityInfo> ParseVulnerableSoftware(HtmlDocument doc, string searchName, string bduId, string url)
+        private List<VulnerabilityInfo> ParseVulnerableSoftware(
+            IWebDriver driver, string searchName, string bduId, string url)
         {
             var results = new List<VulnerabilityInfo>();
 
-            // Ищем основную таблицу атрибутов: table class="table table-striped attr-view-table"
-            var attrTable = doc.DocumentNode.SelectSingleNode("//table[contains(@class, 'attr-view-table')]");
-            if (attrTable == null)
+            Console.WriteLine($"  [DEBUG] Загружаю страницу уязвимости: {url}");
+
+            // Открываем страницу в реальном браузере
+            driver.Navigate().GoToUrl(url);
+
+            // Ждём, пока Vue.js отрендерит данные (исчезнут шаблоны {{...}})
+            var wait = new WebDriverWait(driver, TimeSpan.FromSeconds(15));
+            try
             {
-                Console.WriteLine($"  [!] Не найдена таблица attr-view-table на странице {url}");
+                wait.Until(d =>
+                {
+                    var body = d.FindElement(By.TagName("body"));
+                    var text = body.Text;
+                    // Если нет шаблонов Vue — значит страница отрендерена
+                    return !text.Contains("{{") && text.Contains("Уязвимое ПО");
+                });
+                Console.WriteLine($"  [OK] Страница отрендерена");
+            }
+            catch (WebDriverTimeoutException)
+            {
+                Console.WriteLine($"  [!] Таймаут ожидания рендеринга страницы");
                 return results;
             }
 
-            var attrRows = attrTable.SelectNodes(".//tr");
-            if (attrRows == null) return results;
+            // Получаем отрендерённый HTML
+            var renderedHtml = driver.PageSource;
+            var doc = new HtmlDocument();
+            doc.LoadHtml(renderedHtml);
 
-            // Ищем строку, в которой один из <td> содержит текст "Уязвимое ПО"
-            foreach (var attrRow in attrRows)
+            // === ШАГ 1: Находим основную таблицу атрибутов ===
+            var attrTable = doc.DocumentNode.SelectSingleNode(
+                "//table[contains(@class, 'attr-view-table')]"
+            );
+
+            if (attrTable == null)
             {
-                var cells = attrRow.SelectNodes(".//td");
-                if (cells == null || cells.Count < 2) continue;
+                Console.WriteLine($"  [!] Таблица 'attr-view-table' не найдена");
+                return results;
+            }
 
-                // Проверяем, есть ли в ячейках текст "Уязвимое ПО"
-                bool isVulnSoftwareRow = false;
-                foreach (var cell in cells)
+            // === ШАГ 2: Находим строку с "Уязвимое ПО" ===
+            var vulnRow = attrTable.SelectSingleNode(".//tr[td[contains(., 'Уязвимое ПО')]]");
+
+            if (vulnRow == null)
+            {
+                Console.WriteLine($"  [!] Строка 'Уязвимое ПО' не найдена");
+                return results;
+            }
+
+            // === ШАГ 3: Находим вложенную таблицу с ПО ===
+            var softwareTable = vulnRow.SelectSingleNode(".//table[contains(@class, 'table')]");
+
+            if (softwareTable == null)
+            {
+                Console.WriteLine($"  [!] Вложенная таблица с ПО не найдена");
+                return results;
+            }
+
+            // === ШАГ 4: Находим строки (с tbody или без) ===
+            var innerRows = softwareTable.SelectNodes(".//tbody//tr")
+                            ?? softwareTable.SelectNodes(".//tr");
+
+            if (innerRows == null || innerRows.Count == 0)
+            {
+                Console.WriteLine($"  [!] Строки в таблице не найдены");
+                return results;
+            }
+
+            Console.WriteLine($"  [OK] Найдено {innerRows.Count} строк с ПО");
+
+            // === ШАГ 5: Обрабатываем каждую строку ===
+            foreach (var row in innerRows)
+            {
+                var cells = row.SelectNodes(".//td");
+                if (cells == null || cells.Count < 3) continue;
+
+                // Ячейка 0: Вендор
+                // Ячейка 1: Наименование ПО
+                // Ячейка 2: Версия ПО
+                string vendor = cells[0].InnerText.Trim();
+                string softwareName = cells[1].InnerText.Trim();
+                string version = cells[2].InnerText.Trim();
+
+                Console.WriteLine($"  [DEBUG] Строка: '{vendor}' | '{softwareName}' | '{version}'");
+
+                // Проверяем, совпадает ли наименование с искомым (игнорируя регистр)
+                if (!string.IsNullOrEmpty(softwareName) &&
+                    softwareName.IndexOf(searchName, StringComparison.OrdinalIgnoreCase) >= 0)
                 {
-                    if (cell.InnerText.Trim().Contains("Уязвимое ПО"))
+                    Console.WriteLine($"  [OK] Найдено совпадение: '{softwareName}' (версия: '{version}')");
+
+                    results.Add(new VulnerabilityInfo
                     {
-                        isVulnSoftwareRow = true;
-                        break;
-                    }
+                        BduId = bduId,
+                        Url = url,
+                        SoftwareName = softwareName,
+                        SoftwareVersion = version
+                    });
                 }
+            }
 
-                if (!isVulnSoftwareRow) continue;
-
-                // Нашли нужную строку. Теперь ищем вложенную таблицу внутри этой строки
-                // Структура: <tr><td>Уязвимое ПО</td><td>...<div>...<table class="table">...
-                var innerTable = attrRow.SelectSingleNode(".//table[contains(@class, 'table')]");
-                if (innerTable == null)
-                {
-                    // Возможно, таблица находится в соседней ячейке
-                    foreach (var cell in cells)
-                    {
-                        innerTable = cell.SelectSingleNode(".//table[contains(@class, 'table')]");
-                        if (innerTable != null) break;
-                    }
-                }
-
-                if (innerTable == null)
-                {
-                    Console.WriteLine($"  [!] Не найдена вложенная таблица с ПО на странице {url}");
-                    continue;
-                }
-
-                // Парсим вложенную таблицу
-                var innerRows = innerTable.SelectNodes(".//tbody//tr");
-                if (innerRows == null) continue;
-
-                foreach (var innerRow in innerRows)
-                {
-                    var innerCells = innerRow.SelectNodes(".//td");
-                    if (innerCells == null || innerCells.Count < 2) continue;
-
-                    // По структуре: первый <td> - наименование, следующий <td> - версия
-                    // Но нужно учесть, что перед наименованием может быть вендор
-                    // Ищем ячейку с наименованием, которое совпадает с искомым (без учета регистра)
-                    for (int i = 0; i < innerCells.Count - 1; i++)
-                    {
-                        string cellText = innerCells[i].InnerText.Trim();
-
-                        // Проверяем, содержит ли ячейка искомое наименование (игнорируя регистр)
-                        if (!string.IsNullOrEmpty(cellText) &&
-                            cellText.IndexOf(searchName, StringComparison.OrdinalIgnoreCase) >= 0)
-                        {
-                            // Следующая ячейка — версия
-                            string version = innerCells[i + 1].InnerText.Trim();
-
-                            results.Add(new VulnerabilityInfo
-                            {
-                                BduId = bduId,
-                                Url = url,
-                                SoftwareName = cellText,
-                                SoftwareVersion = version
-                            });
-                            break; // Нашли совпадение в этой строке, переходим к следующей
-                        }
-                    }
-                }
+            if (results.Count == 0)
+            {
+                Console.WriteLine($"  [!] В таблице не найдено ПО с именем '{searchName}'");
             }
 
             return results;
@@ -349,7 +424,6 @@ namespace FSTECParser
             // Очищаем версию компонента от суффиксов типа "-M4", "-beta" и т.д.
             string cleanVersion = CleanVersion(componentVersion);
 
-            // Парсим версию ФСТЭК
             return CheckVersionAgainstRange(cleanVersion, fstecVersion);
         }
 
@@ -435,7 +509,7 @@ namespace FSTECParser
             return false;
         }
 
-        private List<int> ParseVersion(string version)
+        private List<int>? ParseVersion(string version)
         {
             if (string.IsNullOrEmpty(version)) return null;
 
@@ -506,19 +580,19 @@ namespace FSTECParser
                     // Цветовая маркировка по статусу
                     if (result.Status == "Не найдено на сайте")
                     {
-                        rowRange.Style.Fill.BackgroundColor = XLColor.LightGray; // Серый — не найдено
+                        rowRange.Style.Fill.BackgroundColor = XLColor.LightGray;
                     }
                     else if (result.IsMatch)
                     {
-                        rowRange.Style.Fill.BackgroundColor = XLColor.LightGreen; // Зелёный — совпадение
+                        rowRange.Style.Fill.BackgroundColor = XLColor.LightGreen;
                     }
                     else if (result.Status.StartsWith("Ошибка"))
                     {
-                        rowRange.Style.Fill.BackgroundColor = XLColor.Orange; // Оранжевый — ошибка
+                        rowRange.Style.Fill.BackgroundColor = XLColor.Orange;
                     }
                     else
                     {
-                        rowRange.Style.Fill.BackgroundColor = XLColor.LightCoral; // Красный — версия не совпадает
+                        rowRange.Style.Fill.BackgroundColor = XLColor.LightCoral;
                     }
 
                     row++;
@@ -530,17 +604,5 @@ namespace FSTECParser
                 workbook.SaveAs(filePath);
             }
         }
-    }
-
-    public class ResultRow
-    {
-        public string ComponentName { get; set; }
-        public string ComponentVersion { get; set; }
-        public string FstecSoftwareName { get; set; }
-        public string FstecVersion { get; set; }
-        public string BduId { get; set; }
-        public string Url { get; set; }
-        public bool IsMatch { get; set; }
-        public string Status { get; set; }  // Новое поле
     }
 }
