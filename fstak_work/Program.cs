@@ -238,8 +238,8 @@ namespace FSTECParser
                         saveCounter++;
                     }
 
-                    // Сохранение каждые 20 записей
-                    if (results.Count >= 20)
+                    // Сохранение каждые 10 записей
+                    if (results.Count >= 10)
                     {
                         Console.WriteLine($"  [SAVE] Сохраняю пакет из {results.Count} записей...");
                         AppendResultsToExcel(results, outputFilePath);
@@ -267,8 +267,63 @@ namespace FSTECParser
                 Console.WriteLine($"[SAVE] Сохраняю оставшиеся {results.Count} записей...");
                 AppendResultsToExcel(results, outputFilePath);
             }
+            // === НОВОЕ: формируем отчёт (только совпадения и ошибки) ===
+            // Собираем все результаты из файла, чтобы отчёт был полным
+            // (т.к. results сейчас может быть пустым после последнего сохранения)
+            string reportFilePath = Path.Combine(
+                Path.GetDirectoryName(outputFilePath) ?? "",
+                Path.GetFileNameWithoutExtension(outputFilePath) + "_report.xlsx"
+            );
+
+            WriteFilteredReportFromExcel(outputFilePath, reportFilePath);
+
+            Console.WriteLine("\n=== ИТОГИ ===");
+            Console.WriteLine($"Полный файл (отладка): {outputFilePath}");
+            Console.WriteLine($"Отчёт (совпадения + ошибки): {reportFilePath}");
+
         }
 
+        /// <summary>
+        /// Читает все результаты из основного Excel и формирует отчёт
+        /// </summary>
+        private void WriteFilteredReportFromExcel(string sourceFilePath, string reportFilePath)
+        {
+            if (!File.Exists(sourceFilePath))
+            {
+                Console.WriteLine($"[REPORT] Исходный файл не найден: {sourceFilePath}");
+                return;
+            }
+
+            var allResults = new List<ResultRow>();
+
+            using (var workbook = new XLWorkbook(sourceFilePath))
+            {
+                var worksheet = workbook.Worksheet("Результаты");
+                var rows = worksheet.RowsUsed();
+                bool isFirst = true;
+
+                foreach (var row in rows)
+                {
+                    if (isFirst) { isFirst = false; continue; } // пропускаем шапку
+
+                    var r = new ResultRow
+                    {
+                        ComponentName = row.Cell(1).GetValue<string>() ?? "",
+                        ComponentVersion = row.Cell(2).GetValue<string>() ?? "",
+                        FstecSoftwareName = row.Cell(3).GetValue<string>() ?? "",
+                        FstecVersion = row.Cell(4).GetValue<string>() ?? "",
+                        BduId = row.Cell(5).GetValue<string>() ?? "",
+                        Url = row.Cell(6).GetValue<string>() ?? "",
+                        Status = row.Cell(7).GetValue<string>() ?? "",
+                        IsMatch = (row.Cell(7).Style.Fill.BackgroundColor == XLColor.LightGreen)
+                    };
+
+                    allResults.Add(r);
+                }
+            }
+
+            WriteFilteredReportToExcel(allResults, reportFilePath);
+        }
 
         private void CreateExcelWithHeaders(string filePath)
         {
@@ -399,58 +454,248 @@ namespace FSTECParser
 
         private List<RawVulnerabilityLink> FindVulnerabilityLinks(ComponentInfo component)
         {
-            var links = new List<RawVulnerabilityLink>();
-
-            string searchUrl = $"https://bdu.fstec.ru/vul?ajax=vuls&search={Uri.EscapeDataString(component.Name)}";
-
-            var request = new HttpRequestMessage(HttpMethod.Get, searchUrl);
-            request.Headers.Add("X-Requested-With", "XMLHttpRequest");
-
-            var response = _httpClient.SendAsync(request).GetAwaiter().GetResult();
-            var html = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
-
-            if (html.Contains("Нет результатов", StringComparison.OrdinalIgnoreCase))
-            {
-                Console.WriteLine($"  [!] По запросу '{component.Name}' ничего не найдено");
-                return links; // Пустой список — истинное "не найдено"
-            }
-
-            var doc = new HtmlDocument();
-            doc.LoadHtml(html);
-
-            var linkNodes = doc.DocumentNode.SelectNodes(
-                "//a[contains(@href, '/vul/') " +
-                "and not(contains(@href, '?')) " +
-                "and not(ancestor::nav) " +
-                "and not(ancestor::header) " +
-                "and not(ancestor::footer)]"
-            );
-
-            if (linkNodes == null) return links;
-
-            var bduIdPattern = new Regex(@"/vul/(\d{4}-\d+)\s*$");
+            var allLinks = new List<RawVulnerabilityLink>();
             var processedUrls = new HashSet<string>();
+            var bduIdPattern = new Regex(@"/vul/(\d{4}-\d+)\s*$");
 
-            foreach (var linkNode in linkNodes)
+            // === НОВОЕ: Определяем, нужно ли добавить пробел ===
+            string searchQuery = component.Name;
+
+            // Если в наименовании нет пробелов и нет дефисов — это одно короткое слово
+            // Добавляем пробел в конец для точного поиска
+            if (!searchQuery.Contains(" ") && !searchQuery.Contains("-"))
             {
-                var href = linkNode.GetAttributeValue("href", "");
-                if (string.IsNullOrEmpty(href)) continue;
-
-                var match = bduIdPattern.Match(href);
-                if (!match.Success) continue;
-
-                var bduId = "BDU:" + match.Groups[1].Value;
-                var fullUrl = href.StartsWith("http") ? href : "https://bdu.fstec.ru" + href;
-
-                if (processedUrls.Contains(fullUrl)) continue;
-                processedUrls.Add(fullUrl);
-
-                links.Add(new RawVulnerabilityLink { BduId = bduId, Url = fullUrl });
-                Console.WriteLine($"  Найдена ссылка: {bduId}");
+                searchQuery = " " + searchQuery;
+                Console.WriteLine($"  [DEBUG] Добавлен пробел для точного поиска: '{searchQuery.Trim()}'");
             }
 
-            return links;
+            string searchUrl = $"https://bdu.fstec.ru/vul?ajax=vuls&search={Uri.EscapeDataString(searchQuery)}&size=100";
+
+            Console.WriteLine($"  [DEBUG] Начинаю поиск уязвимостей для '{component.Name}'");
+            Console.WriteLine($"  [DEBUG] URL поиска: {searchUrl}");
+
+            int currentPage = 1;
+            int maxPages = 50;
+
+            while (currentPage <= maxPages)
+            {
+                Console.WriteLine($"  [DEBUG] Парсинг страницы {currentPage}: {searchUrl}");
+
+                var request = new HttpRequestMessage(HttpMethod.Get, searchUrl);
+                request.Headers.Add("X-Requested-With", "XMLHttpRequest");
+
+                var response = _httpClient.SendAsync(request).GetAwaiter().GetResult();
+                var html = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+
+                if (html.Contains("Нет результатов", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (currentPage == 1)
+                    {
+                        Console.WriteLine($"  [!] По запросу '{component.Name}' ничего не найдено");
+                    }
+                    return allLinks;
+                }
+
+                var doc = new HtmlDocument();
+                doc.LoadHtml(html);
+
+                // Ищем ссылки на уязвимости на текущей странице
+                var linkNodes = doc.DocumentNode.SelectNodes(
+                    "//a[contains(@href, '/vul/') " +
+                    "and not(contains(@href, '?')) " +
+                    "and not(ancestor::nav) " +
+                    "and not(ancestor::header) " +
+                    "and not(ancestor::footer) " +
+                    "and not(ancestor::ul[contains(@class, 'pagination')])]"
+                );
+
+                int linksFoundOnPage = 0;
+                if (linkNodes != null)
+                {
+                    foreach (var linkNode in linkNodes)
+                    {
+                        var href = linkNode.GetAttributeValue("href", "");
+                        if (string.IsNullOrEmpty(href)) continue;
+
+                        var match = bduIdPattern.Match(href);
+                        if (!match.Success) continue;
+
+                        var bduId = "BDU:" + match.Groups[1].Value;
+                        var fullUrl = href.StartsWith("http") ? href : "https://bdu.fstec.ru" + href;
+
+                        if (processedUrls.Contains(fullUrl)) continue;
+                        processedUrls.Add(fullUrl);
+
+                        allLinks.Add(new RawVulnerabilityLink { BduId = bduId, Url = fullUrl });
+                        linksFoundOnPage++;
+                    }
+                }
+
+                Console.WriteLine($"  [DEBUG] Найдено {linksFoundOnPage} уязвимостей на странице {currentPage}");
+
+                // Ищем ссылку на следующую страницу
+                var nextPageLink = FindNextPageLink(doc, searchUrl);
+
+                if (nextPageLink == null)
+                {
+                    Console.WriteLine($"  [DEBUG] Достигнута последняя страница — завершаю пагинацию");
+                    break;
+                }
+
+                searchUrl = nextPageLink;
+                currentPage++;
+
+                System.Threading.Thread.Sleep(1000);
+            }
+
+            if (currentPage > maxPages)
+            {
+                Console.WriteLine($"  [!] Достигнут лимит в {maxPages} страниц");
+            }
+
+            Console.WriteLine($"  [OK] Всего найдено {allLinks.Count} уязвимостей на {currentPage} страницах");
+            return allLinks;
         }
+
+        /// <summary>
+        /// Записывает в Excel только совпадения (IsMatch=true) и ошибки.
+        /// Исключает: "Не найдено на сайте" и "Версия не совпадает".
+        /// </summary>
+        private void WriteFilteredReportToExcel(List<ResultRow> allResults, string filePath)
+        {
+            // Фильтруем: оставляем только важное
+            var filtered = allResults.Where(r =>
+                r.IsMatch ||                                      // Совпадение версии
+                r.Status.StartsWith("Ошибка", StringComparison.OrdinalIgnoreCase) ||
+                r.Status.StartsWith("Таймаут", StringComparison.OrdinalIgnoreCase) ||
+                r.Status.Contains("не найдена", StringComparison.OrdinalIgnoreCase) ||
+                r.Status.Contains("критическая", StringComparison.OrdinalIgnoreCase) ||
+                r.Status.Contains("пустой результат", StringComparison.OrdinalIgnoreCase)
+            ).ToList();
+
+            Console.WriteLine($"\n[REPORT] Формирую отчёт: {filtered.Count} записей из {allResults.Count}");
+            Console.WriteLine($"  - Совпадений (IsMatch=true): {allResults.Count(r => r.IsMatch)}");
+            Console.WriteLine($"  - Ошибок/проблем: {filtered.Count(r => !r.IsMatch)}");
+
+            if (filtered.Count == 0)
+            {
+                Console.WriteLine($"[REPORT] Нет записей для отчёта — файл не создаётся");
+                return;
+            }
+
+            using (var workbook = new XLWorkbook())
+            {
+                var worksheet = workbook.Worksheets.Add("Отчёт");
+
+                // Заголовки
+                worksheet.Cell(1, 1).Value = "Наименование компонента";
+                worksheet.Cell(1, 2).Value = "Версия компонента";
+                worksheet.Cell(1, 3).Value = "Наименование ПО (ФСТЭК)";
+                worksheet.Cell(1, 4).Value = "Версия ПО (ФСТЭК)";
+                worksheet.Cell(1, 5).Value = "BDU ID";
+                worksheet.Cell(1, 6).Value = "Ссылка";
+                worksheet.Cell(1, 7).Value = "Статус";
+
+                var headerRange = worksheet.Range(1, 1, 1, 7);
+                headerRange.Style.Font.Bold = true;
+                headerRange.Style.Fill.BackgroundColor = XLColor.LightGray;
+                headerRange.Style.Alignment.Horizontal = XLAlignmentHorizontalValues.Center;
+
+                int row = 2;
+                foreach (var result in filtered)
+                {
+                    worksheet.Cell(row, 1).Value = result.ComponentName;
+                    worksheet.Cell(row, 2).Value = result.ComponentVersion;
+                    worksheet.Cell(row, 3).Value = result.FstecSoftwareName;
+                    worksheet.Cell(row, 4).Value = result.FstecVersion;
+                    worksheet.Cell(row, 5).Value = result.BduId;
+                    worksheet.Cell(row, 6).Value = result.Url;
+                    worksheet.Cell(row, 7).Value = result.Status;
+
+                    var rowRange = worksheet.Range(row, 1, row, 7);
+
+                    // Цветовая маркировка
+                    if (result.IsMatch)
+                    {
+                        rowRange.Style.Fill.BackgroundColor = XLColor.LightGreen;
+                    }
+                    else if (result.Status.StartsWith("Ошибка", StringComparison.OrdinalIgnoreCase) ||
+                             result.Status.StartsWith("Таймаут", StringComparison.OrdinalIgnoreCase))
+                    {
+                        rowRange.Style.Fill.BackgroundColor = XLColor.Orange;
+                    }
+                    else
+                    {
+                        rowRange.Style.Fill.BackgroundColor = XLColor.LightYellow;
+                    }
+
+                    row++;
+                }
+
+                // Автоподбор ширины
+                worksheet.Columns().AdjustToContents();
+
+                // Заморозить шапку для удобства
+                worksheet.SheetView.FreezeRows(1);
+
+                workbook.SaveAs(filePath);
+            }
+
+            Console.WriteLine($"[REPORT] Отчёт сохранён: {filePath}");
+        }
+
+
+        /// <summary>
+        /// Ищет ссылку на следующую страницу пагинации
+        /// </summary>
+        /// <summary>
+        /// Ищет ссылку на следующую страницу пагинации
+        /// </summary>
+        private string FindNextPageLink(HtmlDocument doc, string currentUrl)
+        {
+            // Ищем блок пагинации
+            var pagination = doc.DocumentNode.SelectSingleNode("//ul[contains(@class, 'pagination')]");
+            if (pagination == null)
+            {
+                Console.WriteLine($"  [DEBUG] Блок пагинации не найден");
+                return null;
+            }
+
+            // Ищем <li class="next"> БЕЗ класса "disabled"
+            // Если next имеет класс "disabled" — это последняя страница
+            var nextLi = pagination.SelectSingleNode(".//li[contains(@class, 'next') and not(contains(@class, 'disabled'))]");
+
+            if (nextLi == null)
+            {
+                Console.WriteLine($"  [DEBUG] Кнопка 'next' не найдена или disabled — это последняя страница");
+                return null;
+            }
+
+            // Берём ссылку из <li class="next">
+            var nextLink = nextLi.SelectSingleNode(".//a");
+            if (nextLink == null)
+            {
+                Console.WriteLine($"  [DEBUG] Внутри <li class='next'> нет ссылки <a>");
+                return null;
+            }
+
+            var href = nextLink.GetAttributeValue("href", "");
+            if (string.IsNullOrEmpty(href))
+            {
+                Console.WriteLine($"  [DEBUG] Ссылка next пустая");
+                return null;
+            }
+
+            // Декодируем HTML-сущности (&amp; -> &)
+            href = System.Net.WebUtility.HtmlDecode(href);
+
+            // Преобразуем относительную ссылку в абсолютную
+            var fullUrl = href.StartsWith("http") ? href : "https://bdu.fstec.ru" + href;
+
+            Console.WriteLine($"  [DEBUG] Найдена следующая страница: {fullUrl}");
+            return fullUrl;
+        }
+
 
         private VulnerabilityInfo RenderVulnerabilityPage(
      IWebDriver driver, string searchName, RawVulnerabilityLink link)
@@ -689,7 +934,10 @@ namespace FSTECParser
         {
             if (string.IsNullOrEmpty(version)) return version;
 
-            // Убираем суффиксы типа -M4, -beta, -alpha, -rc1 и т.д.
+            // Убираем префиксы типа "v", "V", "ver", "version"
+            version = Regex.Replace(version, @"^[vV](?:er)?s?ion?\s*", "", RegexOptions.IgnoreCase);
+
+            // Убираем суффиксы типа -alpha1, -beta2, -rc1, -M4, -SNAPSHOT
             var match = Regex.Match(version, @"^(\d+(?:\.\d+)*(?:\.\d+)*)");
             if (match.Success)
             {
@@ -706,14 +954,16 @@ namespace FSTECParser
             range = range.Trim();
 
             // Формат: "от X до Y включительно"
-            var rangeMatch = Regex.Match(range, @"от\s+([\d\.]+)\s+до\s+([\d\.]+)\s*(включительно)?");
+            // Изменено: [\w\.\-]+ вместо [\d\.]+ чтобы захватывать суффиксы
+            var rangeMatch = Regex.Match(range, @"от\s+([\w\.\-]+)\s+до\s+([\w\.\-]+)\s*(включительно)?");
             if (rangeMatch.Success)
             {
-                string fromVersion = rangeMatch.Groups[1].Value;
-                string toVersion = rangeMatch.Groups[2].Value;
+                // Очищаем версии от суффиксов перед парсингом
+                string fromVersion = CleanVersion(rangeMatch.Groups[1].Value);
+                string toVersion = CleanVersion(rangeMatch.Groups[2].Value);
                 bool inclusive = rangeMatch.Groups[3].Success;
 
-                var v = ParseVersion(version);
+                var v = ParseVersion(CleanVersion(version));
                 var from = ParseVersion(fromVersion);
                 var to = ParseVersion(toVersion);
 
@@ -726,11 +976,11 @@ namespace FSTECParser
             }
 
             // Формат: "до X"
-            var toMatch = Regex.Match(range, @"до\s+([\d\.]+)");
+            var toMatch = Regex.Match(range, @"до\s+([\w\.\-]+)");
             if (toMatch.Success)
             {
-                string toVersion = toMatch.Groups[1].Value;
-                var v = ParseVersion(version);
+                string toVersion = CleanVersion(toMatch.Groups[1].Value);
+                var v = ParseVersion(CleanVersion(version));
                 var to = ParseVersion(toVersion);
 
                 if (v == null || to == null) return false;
@@ -739,11 +989,11 @@ namespace FSTECParser
             }
 
             // Формат: "от X"
-            var fromMatch = Regex.Match(range, @"от\s+([\d\.]+)");
+            var fromMatch = Regex.Match(range, @"от\s+([\w\.\-]+)");
             if (fromMatch.Success)
             {
-                string fromVersion = fromMatch.Groups[1].Value;
-                var v = ParseVersion(version);
+                string fromVersion = CleanVersion(fromMatch.Groups[1].Value);
+                var v = ParseVersion(CleanVersion(version));
                 var from = ParseVersion(fromVersion);
 
                 if (v == null || from == null) return false;
@@ -752,11 +1002,11 @@ namespace FSTECParser
             }
 
             // Формат: конкретная версия "X.Y.Z"
-            var exactMatch = Regex.Match(range, @"^([\d\.]+)$");
+            var exactMatch = Regex.Match(range, @"^([\w\.\-]+)$");
             if (exactMatch.Success)
             {
-                string exactVersion = exactMatch.Groups[1].Value;
-                var v = ParseVersion(version);
+                string exactVersion = CleanVersion(exactMatch.Groups[1].Value);
+                var v = ParseVersion(CleanVersion(version));
                 var exact = ParseVersion(exactVersion);
 
                 if (v == null || exact == null) return false;
