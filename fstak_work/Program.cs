@@ -65,6 +65,8 @@ namespace FSTECParser
 
         // Новое поле: тип результата парсинга
         public ParseResultType ResultType { get; set; } = ParseResultType.Success;
+
+        public string OtherIds { get; set; } = string.Empty;
     }
 
     public class ResultRow
@@ -77,14 +79,18 @@ namespace FSTECParser
         public string Url { get; set; } = string.Empty;
         public bool IsMatch { get; set; }
         public string Status { get; set; } = string.Empty;
+
+        public string OtherIds { get; set; } = string.Empty;
     }
 
     public class FSTECParser : IDisposable
     {
-        private readonly IWebDriver _driver;
+        private IWebDriver _driver;
         private readonly HttpClient _httpClient;
         private const string UserAgent =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36 Edg/150.0.0.0";
+        private int _vulnCount = 0;
+        private const int RestartAfterVulns = 50; // Перезапускать каждые 50 уязвимостей
 
         public FSTECParser()
         {
@@ -97,6 +103,7 @@ namespace FSTECParser
             options.AddArgument("--disable-web-security");  // Отключить проверку безопасности
             options.AddArgument("--ignore-urlfetcher-cert-requests");  // Игнорировать сертификаты URL
             options.AddArgument("--reduce-security-for-testing");      // Снизить безопасность для тестов
+            options.AddArgument("--disable-dev-shm-usage"); // Заставляет Chrome использовать для временных файлов диск, а не оперативную память.
 
             options.AddArgument("--headless");
             options.AddArgument("--disable-gpu");
@@ -122,7 +129,7 @@ namespace FSTECParser
             _httpClient.DefaultRequestHeaders.Add("User-Agent", UserAgent);
             _httpClient.DefaultRequestHeaders.Add("Accept",
                 "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
-            _httpClient.Timeout = TimeSpan.FromSeconds(180);
+            _httpClient.Timeout = TimeSpan.FromSeconds(300);
         }
 
         public void Dispose()
@@ -193,6 +200,7 @@ namespace FSTECParser
                                 ComponentName = component.Name,
                                 ComponentVersion = component.Version,
                                 BduId = vulnInfo.BduId,
+                                OtherIds = vulnInfo.OtherIds,
                                 Url = vulnInfo.Url,
                                 FstecSoftwareName = vulnInfo.SoftwareName,
                                 FstecVersion = vulnInfo.SoftwareVersion
@@ -313,9 +321,10 @@ namespace FSTECParser
                         FstecSoftwareName = row.Cell(3).GetValue<string>() ?? "",
                         FstecVersion = row.Cell(4).GetValue<string>() ?? "",
                         BduId = row.Cell(5).GetValue<string>() ?? "",
-                        Url = row.Cell(6).GetValue<string>() ?? "",
-                        Status = row.Cell(7).GetValue<string>() ?? "",
-                        IsMatch = (row.Cell(7).Style.Fill.BackgroundColor == XLColor.LightGreen)
+                        OtherIds = row.Cell(6).GetValue<string>() ?? "", 
+                        Url = row.Cell(7).GetValue<string>() ?? "",  
+                        Status = row.Cell(8).GetValue<string>() ?? "",  
+                        IsMatch = (row.Cell(8).Style.Fill.BackgroundColor == XLColor.LightGreen)
                     };
 
                     allResults.Add(r);
@@ -337,8 +346,9 @@ namespace FSTECParser
                 worksheet.Cell(1, 3).Value = "Наименование ПО (ФСТЭК)";
                 worksheet.Cell(1, 4).Value = "Версия ПО (ФСТЭК)";
                 worksheet.Cell(1, 5).Value = "BDU ID";
-                worksheet.Cell(1, 6).Value = "Ссылка";
-                worksheet.Cell(1, 7).Value = "Статус";
+                worksheet.Cell(1, 6).Value = "Идентификаторы других систем описаний уязвимостей"; // <--- НОВЫЙ СТОЛБЕЦ
+                worksheet.Cell(1, 7).Value = "Ссылка";
+                worksheet.Cell(1, 8).Value = "Статус";
 
                 // Форматируем заголовки
                 var headerRange = worksheet.Range(1, 1, 1, 7);
@@ -374,10 +384,14 @@ namespace FSTECParser
                         worksheet.Cell(row, 3).Value = result.FstecSoftwareName;
                         worksheet.Cell(row, 4).Value = result.FstecVersion;
                         worksheet.Cell(row, 5).Value = result.BduId;
-                        worksheet.Cell(row, 6).Value = result.Url;
-                        worksheet.Cell(row, 7).Value = result.Status;
+                        worksheet.Cell(row, 6).Value = result.OtherIds;
+                        worksheet.Cell(row, 7).Value = result.Url;    
+                        worksheet.Cell(row, 8).Value = result.Status;
 
-                        var rowRange = worksheet.Range(row, 1, row, 7);
+                        // Включаем перенос текста для ячейки с идентификаторами, чтобы \n работал
+                        worksheet.Cell(row, 6).Style.Alignment.WrapText = true;
+
+                        var rowRange = worksheet.Range(row, 1, row, 8); // Обновлен диапазон до 8 столбцов
 
                         // Цветовая маркировка по статусу
                         if (result.Status == "Не найдено на сайте")
@@ -593,8 +607,9 @@ namespace FSTECParser
                 worksheet.Cell(1, 3).Value = "Наименование ПО (ФСТЭК)";
                 worksheet.Cell(1, 4).Value = "Версия ПО (ФСТЭК)";
                 worksheet.Cell(1, 5).Value = "BDU ID";
-                worksheet.Cell(1, 6).Value = "Ссылка";
-                worksheet.Cell(1, 7).Value = "Статус";
+                worksheet.Cell(1, 6).Value = "Идентификаторы других систем описаний уязвимостей";
+                worksheet.Cell(1, 7).Value = "Ссылка";
+                worksheet.Cell(1, 8).Value = "Статус";
 
                 var headerRange = worksheet.Range(1, 1, 1, 7);
                 headerRange.Style.Font.Bold = true;
@@ -609,10 +624,12 @@ namespace FSTECParser
                     worksheet.Cell(row, 3).Value = result.FstecSoftwareName;
                     worksheet.Cell(row, 4).Value = result.FstecVersion;
                     worksheet.Cell(row, 5).Value = result.BduId;
-                    worksheet.Cell(row, 6).Value = result.Url;
-                    worksheet.Cell(row, 7).Value = result.Status;
+                    worksheet.Cell(row, 6).Value = result.OtherIds;
+                    worksheet.Cell(row, 6).Style.Alignment.WrapText = true;
+                    worksheet.Cell(row, 7).Value = result.Url;
+                    worksheet.Cell(row, 8).Value = result.Status;
 
-                    var rowRange = worksheet.Range(row, 1, row, 7);
+                    var rowRange = worksheet.Range(row, 1, row, 8);
 
                     // Цветовая маркировка
                     if (result.IsMatch)
@@ -736,6 +753,7 @@ namespace FSTECParser
         private List<VulnerabilityInfo> ParseVulnerableSoftware(
     IWebDriver driver, string searchName, string bduId, string url)
         {
+            //RestartDriverIfNeeded();
             var results = new List<VulnerabilityInfo>();
 
             Console.WriteLine($"  [DEBUG] Загружаю страницу уязвимости: {url}");
@@ -746,7 +764,7 @@ namespace FSTECParser
                 System.Threading.Thread.Sleep(2000);
 
                 // Ждём появления таблицы атрибутов
-                var wait = new WebDriverWait(driver, TimeSpan.FromSeconds(30));
+                var wait = new WebDriverWait(driver, TimeSpan.FromSeconds(180));
                 wait.Until(d =>
                 {
                     var tables = d.FindElements(By.CssSelector("table.attr-view-table"));
@@ -758,6 +776,33 @@ namespace FSTECParser
                 var renderedHtml = driver.PageSource;
                 var doc = new HtmlDocument();
                 doc.LoadHtml(renderedHtml);
+
+                // === ИЗВЛЕЧЕНИЕ ИДЕНТИФИКАТОРОВ (CVE, GHSA) ===
+                var otherIdsList = new List<string>();
+                var idNodes = doc.DocumentNode.SelectNodes("//li[contains(., 'CVE:') or contains(., 'GHSA:')]");
+
+                if (idNodes != null)
+                {
+                    foreach (var node in idNodes)
+                    {
+                        // Текст внутри <li> выглядит как "CVE: CVE-2025-31160"
+                        var text = node.InnerText.Trim();
+                        var parts = text.Split(':');
+                        if (parts.Length >= 2)
+                        {
+                            var id = parts[1].Trim(); // Берем всё после двоеточия и убираем пробелы
+                            if (!string.IsNullOrEmpty(id))
+                            {
+                                otherIdsList.Add(id);
+                            }
+                        }
+                    }
+                }
+
+                // Объединяем найденные идентификаторы через перенос строки
+                string otherIdsString = string.Join("\n", otherIdsList);
+
+
 
                 // ШАГ 1: Находим основную таблицу
                 var attrTable = doc.DocumentNode.SelectSingleNode(
@@ -862,6 +907,7 @@ namespace FSTECParser
                             Url = url,
                             SoftwareName = softwareName,
                             SoftwareVersion = version,
+                            OtherIds = otherIdsString,
                             ResultType = ParseResultType.Success
                         });
                     }
@@ -917,6 +963,36 @@ namespace FSTECParser
             return results;
         }
 
+        private void RestartDriverIfNeeded()
+        {
+            _vulnCount++;
+            if (_vulnCount % RestartAfterVulns == 0)
+            {
+                Console.WriteLine($"  [RESTART] Перезапуск браузера после {_vulnCount} уязвимостей...");
+                try
+                {
+                    _driver.Quit();
+                }
+                catch { }
+
+                // Создаем новый драйвер (код из конструктора)
+                var options = new ChromeOptions();
+                options.AddArgument("--headless");
+                options.AddArgument("--disable-gpu");
+                options.AddArgument("--no-sandbox");
+                options.AddArgument("--disable-dev-shm-usage");
+                options.AddArgument($"user-agent={UserAgent}");
+                options.AddExcludedArgument("enable-automation");
+                options.AddAdditionalOption("useAutomationExtension", false);
+
+                // Нужно сделать поле _driver не readonly, если оно таким является, 
+                // или использовать рефлексию. Проще всего убрать readonly у поля IWebDriver _driver;
+                _driver = new ChromeDriver(options);
+                _driver.Manage().Timeouts().ImplicitWait = TimeSpan.FromSeconds(5);
+
+                System.Threading.Thread.Sleep(2000);
+            }
+        }
 
         private void IsCountEmphty() { }
         private bool IsVersionInRange(string componentVersion, string fstecVersion)
@@ -934,17 +1010,39 @@ namespace FSTECParser
         {
             if (string.IsNullOrEmpty(version)) return version;
 
-            // Убираем префиксы типа "v", "V", "ver", "version"
+            // 1. Если есть ":", удаляем всё до ":" включительно (epoch)
+            int colonIndex = version.IndexOf(':');
+            if (colonIndex >= 0)
+            {
+                version = version.Substring(colonIndex + 1);
+            }
+
+            // 2. Если есть "-", "+" или "~", удаляем всё начиная с первого такого символа
+            int cutIndex = -1;
+            foreach (char c in new[] { '-', '+', '~' })
+            {
+                int idx = version.IndexOf(c);
+                if (idx >= 0 && (cutIndex < 0 || idx < cutIndex))
+                {
+                    cutIndex = idx;
+                }
+            }
+            if (cutIndex >= 0)
+            {
+                version = version.Substring(0, cutIndex);
+            }
+
+            // 3. Убираем префиксы типа "v", "V", "ver", "version"
             version = Regex.Replace(version, @"^[vV](?:er)?s?ion?\s*", "", RegexOptions.IgnoreCase);
 
-            // Убираем суффиксы типа -alpha1, -beta2, -rc1, -M4, -SNAPSHOT
+            // 4. Оставляем только числовую часть в начале
             var match = Regex.Match(version, @"^(\d+(?:\.\d+)*(?:\.\d+)*)");
             if (match.Success)
             {
                 return match.Groups[1].Value;
             }
 
-            return version;
+            return version.Trim();
         }
 
         private bool CheckVersionAgainstRange(string version, string range)
@@ -954,11 +1052,10 @@ namespace FSTECParser
             range = range.Trim();
 
             // Формат: "от X до Y включительно"
-            // Изменено: [\w\.\-]+ вместо [\d\.]+ чтобы захватывать суффиксы
-            var rangeMatch = Regex.Match(range, @"от\s+([\w\.\-]+)\s+до\s+([\w\.\-]+)\s*(включительно)?");
+            // Расширили класс символов: добавили + и ~
+            var rangeMatch = Regex.Match(range, @"от\s+([\w\.\-+~]+)\s+до\s+([\w\.\-+~]+)\s*(включительно)?");
             if (rangeMatch.Success)
             {
-                // Очищаем версии от суффиксов перед парсингом
                 string fromVersion = CleanVersion(rangeMatch.Groups[1].Value);
                 string toVersion = CleanVersion(rangeMatch.Groups[2].Value);
                 bool inclusive = rangeMatch.Groups[3].Success;
@@ -976,7 +1073,7 @@ namespace FSTECParser
             }
 
             // Формат: "до X"
-            var toMatch = Regex.Match(range, @"до\s+([\w\.\-]+)");
+            var toMatch = Regex.Match(range, @"до\s+([\w\.\-+~]+)");
             if (toMatch.Success)
             {
                 string toVersion = CleanVersion(toMatch.Groups[1].Value);
@@ -989,7 +1086,7 @@ namespace FSTECParser
             }
 
             // Формат: "от X"
-            var fromMatch = Regex.Match(range, @"от\s+([\w\.\-]+)");
+            var fromMatch = Regex.Match(range, @"от\s+([\w\.\-+~]+)");
             if (fromMatch.Success)
             {
                 string fromVersion = CleanVersion(fromMatch.Groups[1].Value);
@@ -1002,7 +1099,7 @@ namespace FSTECParser
             }
 
             // Формат: конкретная версия "X.Y.Z"
-            var exactMatch = Regex.Match(range, @"^([\w\.\-]+)$");
+            var exactMatch = Regex.Match(range, @"^([\w\.\-+~]+)$");
             if (exactMatch.Success)
             {
                 string exactVersion = CleanVersion(exactMatch.Groups[1].Value);
