@@ -1,19 +1,12 @@
-﻿using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Linq;
-using System.Net;
-using System.Net.Http;
-using System.Net.Security;
-using System.Security.Cryptography.X509Certificates;
-using System.Text;
-using System.Text.RegularExpressions;
-using System.Threading.Tasks;
-using ClosedXML.Excel;
+﻿using ClosedXML.Excel;
 using HtmlAgilityPack;
 using OpenQA.Selenium;
 using OpenQA.Selenium.Chrome;
 using OpenQA.Selenium.Support.UI;
+using System.Net.Security;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using System.Text.RegularExpressions;
 
 namespace FSTECParser
 {
@@ -471,13 +464,9 @@ namespace FSTECParser
         {
             var allLinks = new List<RawVulnerabilityLink>();
             var processedUrls = new HashSet<string>();
-            var bduIdPattern = new Regex(@"/vul/(\d{4}-\d+)\s*$");
+            var bduIdPattern = new Regex(@"/vul/(\d{4}-\d+)");
 
-            // === НОВОЕ: Определяем, нужно ли добавить пробел ===
             string searchQuery = component.Name;
-
-            // Если в наименовании нет пробелов и нет дефисов — это одно короткое слово
-            // Добавляем пробел в конец для точного поиска
             if (!searchQuery.Contains(" ") && !searchQuery.Contains("-"))
             {
                 searchQuery = " " + searchQuery;
@@ -487,14 +476,13 @@ namespace FSTECParser
             string searchUrl = $"https://bdu.fstec.ru/vul?ajax=vuls&search={Uri.EscapeDataString(searchQuery)}&size=100";
 
             Console.WriteLine($"  [DEBUG] Начинаю поиск уязвимостей для '{component.Name}'");
-            Console.WriteLine($"  [DEBUG] URL поиска: {searchUrl}");
 
             int currentPage = 1;
             int maxPages = 50;
 
             while (currentPage <= maxPages)
             {
-                Console.WriteLine($"  [DEBUG] Парсинг страницы {currentPage}: {searchUrl}");
+                Console.WriteLine($"  [DEBUG] Парсинг страницы {currentPage}");
 
                 var request = new HttpRequestMessage(HttpMethod.Get, searchUrl);
                 request.Headers.Add("X-Requested-With", "XMLHttpRequest");
@@ -514,23 +502,26 @@ namespace FSTECParser
                 var doc = new HtmlDocument();
                 doc.LoadHtml(html);
 
-                // Ищем ссылки на уязвимости на текущей странице
-                var linkNodes = doc.DocumentNode.SelectNodes(
-                    "//a[contains(@href, '/vul/') " +
-                    "and not(contains(@href, '?')) " +
-                    "and not(ancestor::nav) " +
-                    "and not(ancestor::header) " +
-                    "and not(ancestor::footer) " +
-                    "and not(ancestor::ul[contains(@class, 'pagination')])]"
-                );
+                // === ДИАГНОСТИКА: Показываем количество таблиц на странице ===
+                var allTables = doc.DocumentNode.SelectNodes("//table");
+                int tableCount = allTables?.Count ?? 0;
+                Console.WriteLine($"  [DEBUG] Найдено таблиц на странице: {tableCount}");
+
+                // === ИЩЕМ ССЫЛКИ В ПЕРВОЙ ТАБЛИЦЕ (таблица результатов поиска) ===
+                var linkNodes = doc.DocumentNode.SelectNodes("//table[1]//a[contains(@href, '/vul/')]");
 
                 int linksFoundOnPage = 0;
                 if (linkNodes != null)
                 {
+                    Console.WriteLine($"  [DEBUG] В первой таблице найдено ссылок с '/vul/': {linkNodes.Count}");
+
                     foreach (var linkNode in linkNodes)
                     {
-                        var href = linkNode.GetAttributeValue("href", "");
+                        var href = linkNode.GetAttributeValue("href", "").Trim();
                         if (string.IsNullOrEmpty(href)) continue;
+
+                        // Игнорируем ссылки с параметрами
+                        if (href.Contains("?")) continue;
 
                         var match = bduIdPattern.Match(href);
                         if (!match.Success) continue;
@@ -545,10 +536,18 @@ namespace FSTECParser
                         linksFoundOnPage++;
                     }
                 }
+                else
+                {
+                    Console.WriteLine($"  [!] В первой таблице ссылки не найдены. Проверьте debug_search_...html");
+                }
 
                 Console.WriteLine($"  [DEBUG] Найдено {linksFoundOnPage} уязвимостей на странице {currentPage}");
 
-                // Ищем ссылку на следующую страницу
+                if (linksFoundOnPage > 0)
+                {
+                    var firstThree = allLinks.Skip(allLinks.Count - linksFoundOnPage).Take(3).Select(l => l.BduId);
+                }
+
                 var nextPageLink = FindNextPageLink(doc, searchUrl);
 
                 if (nextPageLink == null)
